@@ -2,6 +2,7 @@ import discord
 from discord import app_commands
 import re
 import json
+from urllib.parse import urlparse
 import os
 import asyncio
 import aiohttp
@@ -347,6 +348,10 @@ async def on_message(message):
         # Résolution impossible (lien court qui n'a pas abouti) : rien à corriger.
         print(f"[TikTok] lien ignoré, URL non résolue : {resolved_url}", flush=True)
         return
+
+    # TikTok ajoute des paramètres de suivi (?_r=1&_t=...) à l'URL résolue.
+    # On les retire : ils alourdissent le lien et peuvent gêner l'aperçu.
+    resolved_url = urlparse(resolved_url)._replace(query='', fragment='').geturl()
 
     is_photo = '/photo/' in resolved_url
     if is_photo and not cfg["photos"]:
