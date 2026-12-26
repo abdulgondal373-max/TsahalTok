@@ -1,6 +1,7 @@
 import discord
 from discord import app_commands
 import re
+import json
 import os
 import asyncio
 import aiohttp
@@ -44,6 +45,45 @@ BROWSER_HEADERS = {
 }
 
 http_session: aiohttp.ClientSession | None = None
+
+
+# ------------------------------------------
+# Réglages par serveur (commande /settings)
+# ------------------------------------------
+# Stockés dans un fichier JSON. Attention : sur Koyeb sans volume, le disque
+# est effacé à chaque redéploiement, les réglages reviennent alors aux valeurs
+# par défaut (bot activé, vidéos + photos).
+SETTINGS_FILE = os.environ.get('SETTINGS_FILE', 'settings.json')
+DEFAULT_SETTINGS = {"enabled": True, "videos": True, "photos": True}
+
+
+def _load_settings() -> dict:
+    try:
+        with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+guild_settings: dict = _load_settings()
+
+
+def save_settings():
+    try:
+        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(guild_settings, f)
+    except Exception as e:
+        print(f"[Réglages] impossible de sauvegarder : {e}", flush=True)
+
+
+def get_settings(guild_id) -> dict:
+    # En message privé (pas de serveur) : réglages par défaut, non modifiables.
+    if guild_id is None:
+        return dict(DEFAULT_SETTINGS)
+    cfg = guild_settings.setdefault(str(guild_id), dict(DEFAULT_SETTINGS))
+    for key, value in DEFAULT_SETTINGS.items():
+        cfg.setdefault(key, value)
+    return cfg
 
 
 def swap_domain(url: str, old_domain: str, new_domain: str) -> str:
@@ -97,17 +137,18 @@ async def suppress_original_embed(message):
 # ==========================================
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.default_permissions(administrator=True)
 @tree.command(name="dire", description="Envoie un message avec le bot (réservé au propriétaire)")
 @app_commands.describe(
-    cible="ID du salon ou de l'utilisateur à qui envoyer le message",
     texte="Le message à envoyer (optionnel si un fichier est joint)",
+    cible="ID du salon/utilisateur visé. Si vide sur un serveur : salon courant",
     message_id="ID du message auquel répondre (optionnel)",
     fichier="Fichier à joindre (optionnel)"
 )
 async def dire(
     interaction: discord.Interaction,
-    cible: str,
     texte: str = None,
+    cible: str = None,
     message_id: str = None,
     fichier: discord.Attachment = None
 ):
@@ -122,6 +163,18 @@ async def dire(
             "❌ Il faut au moins un texte ou un fichier.", ephemeral=True
         )
         return
+
+    # Si aucune cible n'est précisée : on prend le salon courant quand la
+    # commande est exécutée sur un serveur (impossible à déduire en DM).
+    if not cible:
+        if interaction.guild is not None:
+            cible = str(interaction.channel.id)
+        else:
+            await interaction.response.send_message(
+                "❌ En message privé, précise une cible (ID de salon ou d'utilisateur).",
+                ephemeral=True
+            )
+            return
 
     await interaction.response.defer(ephemeral=True)
 
@@ -156,7 +209,106 @@ async def dire(
 
 
 # ==========================================
-# 4. ÉVÉNEMENTS DU BOT
+# 4. COMMANDE /settings (interface visible uniquement par celui qui l'ouvre)
+# ==========================================
+def build_settings_embed(cfg: dict) -> discord.Embed:
+    types = []
+    if cfg["videos"]:
+        types.append("🎥 Vidéos")
+    if cfg["photos"]:
+        types.append("🖼️ Photos")
+    embed = discord.Embed(
+        title="⚙️ Réglages TsahalTok",
+        description="Ces réglages s'appliquent à tout le serveur.",
+        color=0x2ECC71 if cfg["enabled"] else 0xE74C3C,
+    )
+    embed.add_field(
+        name="État du bot",
+        value="🟢 Activé" if cfg["enabled"] else "🔴 Désactivé",
+        inline=False,
+    )
+    embed.add_field(
+        name="Liens TikTok corrigés",
+        value=" + ".join(types) if types else "Aucun",
+        inline=False,
+    )
+    return embed
+
+
+class SettingsView(discord.ui.View):
+    def __init__(self, guild_id: int, user_id: int):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.sync_components()
+
+    def sync_components(self):
+        cfg = get_settings(self.guild_id)
+        self.toggle_bot.label = "Désactiver le bot" if cfg["enabled"] else "Activer le bot"
+        self.toggle_bot.style = (
+            discord.ButtonStyle.danger if cfg["enabled"] else discord.ButtonStyle.success
+        )
+        self.types_select.options = [
+            discord.SelectOption(label="Vidéos", value="videos", emoji="🎥", default=cfg["videos"]),
+            discord.SelectOption(label="Photos", value="photos", emoji="🖼️", default=cfg["photos"]),
+        ]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ Cette interface n'est pas à toi.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Désactiver le bot", style=discord.ButtonStyle.danger)
+    async def toggle_bot(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = get_settings(self.guild_id)
+        cfg["enabled"] = not cfg["enabled"]
+        save_settings()
+        self.sync_components()
+        await interaction.response.edit_message(embed=build_settings_embed(cfg), view=self)
+
+    @discord.ui.select(
+        placeholder="Types de liens à corriger",
+        min_values=1,
+        max_values=2,
+        options=[
+            discord.SelectOption(label="Vidéos", value="videos", emoji="🎥"),
+            discord.SelectOption(label="Photos", value="photos", emoji="🖼️"),
+        ],
+    )
+    async def types_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        cfg = get_settings(self.guild_id)
+        cfg["videos"] = "videos" in select.values
+        cfg["photos"] = "photos" in select.values
+        save_settings()
+        self.sync_components()
+        await interaction.response.edit_message(embed=build_settings_embed(cfg), view=self)
+
+
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.allowed_contexts(guilds=True, dms=False, private_channels=False)
+@app_commands.default_permissions(manage_guild=True)
+@tree.command(name="settings", description="Régler le bot (activer/désactiver, vidéos, photos)")
+async def settings(interaction: discord.Interaction):
+    is_owner = interaction.user.id == OWNER_ID
+    if not is_owner and not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "❌ Il faut la permission « Gérer le serveur » pour changer les réglages.",
+            ephemeral=True,
+        )
+        return
+
+    cfg = get_settings(interaction.guild.id)
+    view = SettingsView(interaction.guild.id, interaction.user.id)
+    await interaction.response.send_message(
+        embed=build_settings_embed(cfg), view=view, ephemeral=True
+    )
+
+
+# ==========================================
+# 5. ÉVÉNEMENTS DU BOT
 # ==========================================
 @client.event
 async def on_ready():
@@ -184,18 +336,36 @@ async def on_message(message):
     if not tiktok_match:
         return
 
+    cfg = get_settings(message.guild.id if message.guild else None)
+    if not cfg["enabled"]:
+        return
+
     original_url = tiktok_match.group(0)
     resolved_url = await resolve_tiktok_url(original_url)
-    if '/photo/' in resolved_url:
+
+    if 'tiktok.com' not in resolved_url:
+        # Résolution impossible (lien court qui n'a pas abouti) : rien à corriger.
+        print(f"[TikTok] lien ignoré, URL non résolue : {resolved_url}", flush=True)
+        return
+
+    is_photo = '/photo/' in resolved_url
+    if is_photo and not cfg["photos"]:
+        return
+    if not is_photo and not cfg["videos"]:
+        return
+
+    if is_photo:
         fixed_url = swap_domain(resolved_url, 'tiktok.com', 'tnktok.com')
+        label = "🖼️ Voici les photos :"
     else:
         fixed_url = swap_domain(resolved_url, 'tiktok.com', 'kktiktok.com')
+        label = "🎥 Voici la vidéo :"
 
-    await reply_with_retry(message, content=f"🎥 Voici la vidéo :\n{fixed_url}")
+    await reply_with_retry(message, content=f"{label}\n{fixed_url}")
     await suppress_original_embed(message)
 
 # ==========================================
-# 5. DÉMARRAGE
+# 6. DÉMARRAGE
 # ==========================================
 keep_alive()
 
